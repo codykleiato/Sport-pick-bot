@@ -202,7 +202,7 @@ def build_session():
         {
             "Accept": "application/json",
             "User-Agent": (
-                "Sports-Favorite-Radar/1.2"
+                "Sports-Favorite-Radar/1.3"
             ),
         }
     )
@@ -409,6 +409,34 @@ def get_sport_name(market):
         return "Hockey"
 
     return "Sports"
+
+
+def get_sport_emoji(sport):
+
+    sport_emojis = {
+        "NFL": "🏈",
+        "College Football": "🏈",
+        "NBA": "🏀",
+        "WNBA": "🏀",
+        "College Basketball": "🏀",
+        "MLB": "⚾",
+        "NHL": "🏒",
+        "Soccer": "⚽",
+        "Tennis": "🎾",
+        "Golf": "⛳",
+        "UFC": "🥊",
+        "MMA": "🥊",
+        "Boxing": "🥊",
+        "Football": "🏈",
+        "Basketball": "🏀",
+        "Baseball": "⚾",
+        "Hockey": "🏒",
+    }
+
+    return sport_emojis.get(
+        sport,
+        "🏆",
+    )
 
 
 def market_prices(market):
@@ -726,6 +754,7 @@ def build_sports_embed(market, pick):
     )
 
     sport = get_sport_name(market)
+    sport_emoji = get_sport_emoji(sport)
     game = market_title(market)
 
     probability = round(
@@ -736,11 +765,11 @@ def build_sports_embed(market, pick):
     volume = pick["volume"]
 
     description = (
-        f"🏆 **{sport} PICK RADAR**\n\n"
+        f"{sport_emoji} **{sport} PICK RADAR**\n\n"
+        f"🏟️ **GAME**\n"
+        f"**{game}**\n\n"
         f"🎯 **WHAT TO BET**\n"
         f"{bet_instruction(pick)}\n\n"
-        f"🏟️ **GAME / MARKET**\n"
-        f"**{game}**\n\n"
         f"📊 **MARKET-IMPLIED WIN CHANCE**\n"
         f"**{probability}%**\n\n"
         f"💵 **LIVE KALSHI PRICES**\n"
@@ -754,6 +783,12 @@ def build_sports_embed(market, pick):
         f"Status: **PASSED**\n\n"
         f"🕒 **MARKET CLOSE**\n"
         f"**{close_time}**\n\n"
+        f"🛡️ **SAFETY ALERT**\n"
+        f"If this game or market starts moving "
+        f"against your position, do not chase it. "
+        f"Use a pre-set exit or cash-out plan "
+        f"to limit loss or protect a near "
+        f"break-even result.\n\n"
         f"🔍 **WHY IT ALERTED**\n"
         f"{pick['reason']}\n\n"
         f"🏷️ Market: `{ticker}`\n\n"
@@ -763,8 +798,9 @@ def build_sports_embed(market, pick):
 
     return {
         "title": (
-            f"{result_emoji(pick['signal'])} "
-            f"{sport} — {pick['signal']}"
+            f"{sport_emoji} "
+            f"{sport} — "
+            f"{pick['signal']}"
         ),
         "description": description,
         "color": result_color(
