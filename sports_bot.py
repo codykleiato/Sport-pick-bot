@@ -30,42 +30,42 @@ KALSHI_API_BASE_URL = os.getenv(
 CHECK_EVERY_SECONDS = int(
     os.getenv(
         "CHECK_EVERY_SECONDS",
-        "300",
+        "30",
     )
 )
 
 MIN_WIN_PROBABILITY = float(
     os.getenv(
         "MIN_WIN_PROBABILITY",
-        "70",
+        "1",
     )
 )
 
 MIN_VOLUME = float(
     os.getenv(
         "MIN_VOLUME",
-        "100",
+        "0",
     )
 )
 
 MAX_SPREAD_CENTS = float(
     os.getenv(
         "MAX_SPREAD_CENTS",
-        "8",
+        "100",
     )
 )
 
 MAX_ALERTS_PER_SCAN = int(
     os.getenv(
         "MAX_ALERTS_PER_SCAN",
-        "5",
+        "1",
     )
 )
 
 ALERT_COOLDOWN_SECONDS = int(
     os.getenv(
         "ALERT_COOLDOWN_SECONDS",
-        "3600",
+        "60",
     )
 )
 
@@ -122,11 +122,10 @@ def home():
         {
             "status": "running",
             "service": "Sports Favorite Radar",
-            "mode": "alert-only",
-            "minimum_implied_probability": (
-                MIN_WIN_PROBABILITY
+            "mode": "Discord test mode",
+            "check_every_seconds": (
+                CHECK_EVERY_SECONDS
             ),
-            "minimum_volume": MIN_VOLUME,
         }
     )
 
@@ -202,7 +201,7 @@ def build_session():
         {
             "Accept": "application/json",
             "User-Agent": (
-                "Sports-Favorite-Radar/1.0"
+                "Sports-Favorite-Radar/1.1"
             ),
         }
     )
@@ -226,6 +225,7 @@ def default_state():
         "status": "running",
         "last_scan_at": None,
         "last_error": None,
+        "test_message_sent": False,
         "sent_alerts": {},
     }
 
@@ -441,8 +441,8 @@ def get_favorite_pick(market):
             "volume": volume,
             "prices": prices,
             "reason": (
-                "YES is the market favorite "
-                "and passed volume/spread filters."
+                "YES passed the temporary "
+                "Discord test filters."
             ),
         }
 
@@ -459,8 +459,8 @@ def get_favorite_pick(market):
             "volume": volume,
             "prices": prices,
             "reason": (
-                "NO is the market favorite "
-                "and passed volume/spread filters."
+                "NO passed the temporary "
+                "Discord test filters."
             ),
         }
 
@@ -602,6 +602,28 @@ def market_title(market):
     )
 
 
+def build_test_embed():
+
+    return {
+        "title": "✅ SPORTS BOT TEST",
+        "description": (
+            "🏆 **Sports Favorite Radar**\n\n"
+            "Discord webhook connection is working.\n\n"
+            "This is a one-time startup test. "
+            "The bot is alert-only and "
+            "does not place Kalshi orders."
+        ),
+        "color": 0x2ECC71,
+        "footer": {
+            "text": (
+                "Sports Favorite Radar | "
+                "Discord Test"
+            )
+        },
+        "timestamp": utc_now().isoformat(),
+    }
+
+
 def build_sports_embed(market, pick):
 
     prices = pick["prices"]
@@ -628,7 +650,7 @@ def build_sports_embed(market, pick):
 
     description = (
         "🏆 **Sports Favorite Radar**\n"
-        "Mode: **Alert only — no orders placed**\n\n"
+        "Mode: **Test mode — alert only**\n\n"
         "📊 **SIGNAL**\n"
         f"**{pick['signal']}**\n\n"
         "🎯 **MARKET-IMPLIED WIN CHANCE**\n"
@@ -643,15 +665,15 @@ def build_sports_embed(market, pick):
         "💧 **LIQUIDITY CHECK**\n"
         f"Volume: **{volume:,.0f}**\n"
         f"Favorite-side spread: **{spread:.1f}c**\n"
-        "Status: **PASSED**\n\n"
+        "Status: **TEST FILTER PASSED**\n\n"
         "🔍 **MARKET ANALYSIS**\n"
         f"{pick['reason']}\n\n"
         "🗓️ **MARKET CLOSE**\n"
         f"**{close_time}**\n\n"
         "🏷️ **TICKER**\n"
         f"`{ticker}`\n\n"
-        "⚠️ This is a market-implied "
-        "probability filter, not a guaranteed win."
+        "⚠️ Test mode only. "
+        "No order is being placed."
     )
 
     return {
@@ -666,7 +688,7 @@ def build_sports_embed(market, pick):
         "footer": {
             "text": (
                 "Sports Favorite Radar | "
-                "Alert Only"
+                "Test Mode"
             )
         },
         "timestamp": utc_now().isoformat(),
@@ -702,6 +724,40 @@ def send_discord(embed):
     except requests.RequestException as error:
 
         return False, str(error)
+
+
+def send_startup_test(state):
+
+    if state.get("test_message_sent"):
+        return state
+
+    success, error = send_discord(
+        build_test_embed()
+    )
+
+    if success:
+
+        state["test_message_sent"] = True
+        state["last_error"] = None
+
+        logger.info(
+            "Discord startup test sent."
+        )
+
+    else:
+
+        state["last_error"] = (
+            f"Discord startup test failed: {error}"
+        )
+
+        logger.error(
+            "%s",
+            state["last_error"],
+        )
+
+    save_state(state)
+
+    return state
 
 
 def scan_once(state):
@@ -839,21 +895,16 @@ def main():
     state = load_state()
 
     logger.info(
-        "Sports Favorite Radar started."
-    )
-
-    logger.info(
-        "Rule: %s%%+ implied chance, "
-        "%s+ volume, %sc max spread.",
-        MIN_WIN_PROBABILITY,
-        MIN_VOLUME,
-        MAX_SPREAD_CENTS,
+        "Sports Favorite Radar test "
+        "mode started."
     )
 
     Thread(
         target=run_web_server,
         daemon=True,
     ).start()
+
+    state = send_startup_test(state)
 
     while RUNNING:
 
