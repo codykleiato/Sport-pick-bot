@@ -30,42 +30,42 @@ KALSHI_API_BASE_URL = os.getenv(
 CHECK_EVERY_SECONDS = int(
     os.getenv(
         "CHECK_EVERY_SECONDS",
-        "30",
+        "300",
     )
 )
 
 MIN_WIN_PROBABILITY = float(
     os.getenv(
         "MIN_WIN_PROBABILITY",
-        "1",
+        "70",
     )
 )
 
 MIN_VOLUME = float(
     os.getenv(
         "MIN_VOLUME",
-        "0",
+        "100",
     )
 )
 
 MAX_SPREAD_CENTS = float(
     os.getenv(
         "MAX_SPREAD_CENTS",
-        "100",
+        "8",
     )
 )
 
 MAX_ALERTS_PER_SCAN = int(
     os.getenv(
         "MAX_ALERTS_PER_SCAN",
-        "1",
+        "5",
     )
 )
 
 ALERT_COOLDOWN_SECONDS = int(
     os.getenv(
         "ALERT_COOLDOWN_SECONDS",
-        "60",
+        "3600",
     )
 )
 
@@ -122,10 +122,11 @@ def home():
         {
             "status": "running",
             "service": "Sports Favorite Radar",
-            "mode": "Discord test mode",
-            "check_every_seconds": (
-                CHECK_EVERY_SECONDS
+            "mode": "alert-only",
+            "minimum_implied_probability": (
+                MIN_WIN_PROBABILITY
             ),
+            "minimum_volume": MIN_VOLUME,
         }
     )
 
@@ -201,7 +202,7 @@ def build_session():
         {
             "Accept": "application/json",
             "User-Agent": (
-                "Sports-Favorite-Radar/1.1"
+                "Sports-Favorite-Radar/1.2"
             ),
         }
     )
@@ -342,6 +343,74 @@ def is_sports_market(market):
     )
 
 
+def get_sport_name(market):
+
+    searchable_text = " ".join(
+        str(
+            market.get(key, "")
+        )
+        for key in (
+            "ticker",
+            "title",
+            "subtitle",
+            "event_ticker",
+        )
+    ).lower()
+
+    if "ncaaf" in searchable_text:
+        return "College Football"
+
+    if "ncaab" in searchable_text:
+        return "College Basketball"
+
+    if "wnba" in searchable_text:
+        return "WNBA"
+
+    if "nfl" in searchable_text:
+        return "NFL"
+
+    if "nba" in searchable_text:
+        return "NBA"
+
+    if "mlb" in searchable_text:
+        return "MLB"
+
+    if "nhl" in searchable_text:
+        return "NHL"
+
+    if "soccer" in searchable_text:
+        return "Soccer"
+
+    if "tennis" in searchable_text:
+        return "Tennis"
+
+    if "golf" in searchable_text:
+        return "Golf"
+
+    if "ufc" in searchable_text:
+        return "UFC"
+
+    if "mma" in searchable_text:
+        return "MMA"
+
+    if "boxing" in searchable_text:
+        return "Boxing"
+
+    if "football" in searchable_text:
+        return "Football"
+
+    if "basketball" in searchable_text:
+        return "Basketball"
+
+    if "baseball" in searchable_text:
+        return "Baseball"
+
+    if "hockey" in searchable_text:
+        return "Hockey"
+
+    return "Sports"
+
+
 def market_prices(market):
 
     yes_bid = cents(
@@ -441,8 +510,9 @@ def get_favorite_pick(market):
             "volume": volume,
             "prices": prices,
             "reason": (
-                "YES passed the temporary "
-                "Discord test filters."
+                "YES is the market favorite "
+                "and passed the volume and "
+                "spread checks."
             ),
         }
 
@@ -459,8 +529,9 @@ def get_favorite_pick(market):
             "volume": volume,
             "prices": prices,
             "reason": (
-                "NO passed the temporary "
-                "Discord test filters."
+                "NO is the market favorite "
+                "and passed the volume and "
+                "spread checks."
             ),
         }
 
@@ -602,16 +673,29 @@ def market_title(market):
     )
 
 
+def bet_instruction(pick):
+
+    if pick["side"] == "YES":
+
+        return (
+            "BET **YES** on this market"
+        )
+
+    return (
+        "BET **NO** on this market"
+    )
+
+
 def build_test_embed():
 
     return {
         "title": "✅ SPORTS BOT TEST",
         "description": (
             "🏆 **Sports Favorite Radar**\n\n"
-            "Discord webhook connection is working.\n\n"
-            "This is a one-time startup test. "
-            "The bot is alert-only and "
-            "does not place Kalshi orders."
+            "Your Discord webhook connection "
+            "is working.\n\n"
+            "The bot is alert-only and does "
+            "not place orders."
         ),
         "color": 0x2ECC71,
         "footer": {
@@ -641,6 +725,9 @@ def build_sports_embed(market, pick):
         "N/A",
     )
 
+    sport = get_sport_name(market)
+    game = market_title(market)
+
     probability = round(
         pick["probability"]
     )
@@ -649,37 +736,35 @@ def build_sports_embed(market, pick):
     volume = pick["volume"]
 
     description = (
-        "🏆 **Sports Favorite Radar**\n"
-        "Mode: **Test mode — alert only**\n\n"
-        "📊 **SIGNAL**\n"
-        f"**{pick['signal']}**\n\n"
-        "🎯 **MARKET-IMPLIED WIN CHANCE**\n"
+        f"🏆 **{sport} PICK RADAR**\n\n"
+        f"🎯 **WHAT TO BET**\n"
+        f"{bet_instruction(pick)}\n\n"
+        f"🏟️ **GAME / MARKET**\n"
+        f"**{game}**\n\n"
+        f"📊 **MARKET-IMPLIED WIN CHANCE**\n"
         f"**{probability}%**\n\n"
-        "📈 **MARKET / GAME**\n"
-        f"**{market_title(market)}**\n\n"
-        "💵 **LIVE KALSHI PRICES**\n"
+        f"💵 **LIVE KALSHI PRICES**\n"
         f"YES: **{cents_text(prices['yes_bid'])} bid / "
         f"{cents_text(prices['yes_ask'])} ask**\n"
         f"NO: **{cents_text(prices['no_bid'])} bid / "
         f"{cents_text(prices['no_ask'])} ask**\n\n"
-        "💧 **LIQUIDITY CHECK**\n"
+        f"💧 **MARKET QUALITY**\n"
         f"Volume: **{volume:,.0f}**\n"
-        f"Favorite-side spread: **{spread:.1f}c**\n"
-        "Status: **TEST FILTER PASSED**\n\n"
-        "🔍 **MARKET ANALYSIS**\n"
-        f"{pick['reason']}\n\n"
-        "🗓️ **MARKET CLOSE**\n"
+        f"Spread: **{spread:.1f}c**\n"
+        f"Status: **PASSED**\n\n"
+        f"🕒 **MARKET CLOSE**\n"
         f"**{close_time}**\n\n"
-        "🏷️ **TICKER**\n"
-        f"`{ticker}`\n\n"
-        "⚠️ Test mode only. "
-        "No order is being placed."
+        f"🔍 **WHY IT ALERTED**\n"
+        f"{pick['reason']}\n\n"
+        f"🏷️ Market: `{ticker}`\n\n"
+        f"⚠️ Market-implied probability is "
+        f"not a guaranteed outcome."
     )
 
     return {
         "title": (
             f"{result_emoji(pick['signal'])} "
-            "SPORTS FAVORITE ALERT"
+            f"{sport} — {pick['signal']}"
         ),
         "description": description,
         "color": result_color(
@@ -688,7 +773,7 @@ def build_sports_embed(market, pick):
         "footer": {
             "text": (
                 "Sports Favorite Radar | "
-                "Test Mode"
+                "Alert Only"
             )
         },
         "timestamp": utc_now().isoformat(),
@@ -895,8 +980,15 @@ def main():
     state = load_state()
 
     logger.info(
-        "Sports Favorite Radar test "
-        "mode started."
+        "Sports Favorite Radar started."
+    )
+
+    logger.info(
+        "Rule: %s%%+ implied chance, "
+        "%s+ volume, %sc max spread.",
+        MIN_WIN_PROBABILITY,
+        MIN_VOLUME,
+        MAX_SPREAD_CENTS,
     )
 
     Thread(
