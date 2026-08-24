@@ -1,160 +1,1062 @@
+import csv
 import json
 import logging
 import os
 import signal
 import time
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Thread
 
 import requests
 from flask import Flask, jsonify
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
+# ============================================================
+# SETTINGS
+# ============================================================
+
+KALSHI_BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
+DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
+
+CHECK_EVERY_SECONDS = int(os.getenv("CHECK_EVERY_SECONDS", "60"))
+LIVE_GAME_CHECK_SECONDS = int(os.getenv("LIVE_GAME_CHECK_SECONDS", "30"))
+LIVE_PRICE_MOVE_CENTS = int(os.getenv("LIVE_PRICE_MOVE_CENTS", "5"))
+LIVE_TRACK_HOURS = int(os.getenv("LIVE_TRACK_HOURS", "8"))
+
+MIN_FAVORITE_PROBABILITY = int(
+    os.getenv("MIN_FAVORITE_PROBABILITY", "70")
+)
+MIN_VOLUME = int(os.getenv("MIN_VOLUME", "100"))
+MAX_SPREAD_CENTS = int(os.getenv("MAX_SPREAD_CENTS", "8"))
+MAX_ALERTS_PER_SCAN = int(os.getenv("MAX_ALERTS_PER_SCAN", "3"))
+ALERT_COOLDOWN_SECONDS = int(
+    os.getenv("ALERT_COOLDOWN_SECONDS", "14400")
+)
+
+STATE_FILE = Path("sports_state.json")
+PICK_LOG_FILE = Path("pick_log.csv")
 
 app = Flask(__name__)
 
-
-DISCORD_WEBHOOK_URL = os.getenv(
-    "DISCORD_WEBHOOK_URL",
-    "",
-).strip()
-
-KALSHI_API_BASE_URL = os.getenv(
-    "KALSHI_API_BASE_URL",
-    "https://external-api.kalshi.com/"
-    "trade-api/v2",
-).rstrip("/")
-
-CHECK_EVERY_SECONDS = int(
-    os.getenv(
-        "CHECK_EVERY_SECONDS",
-        "300",
-    )
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
-
-MIN_WIN_PROBABILITY = float(
-    os.getenv(
-        "MIN_WIN_PROBABILITY",
-        "70",
-    )
-)
-
-MIN_VOLUME = float(
-    os.getenv(
-        "MIN_VOLUME",
-        "100",
-    )
-)
-
-MAX_SPREAD_CENTS = float(
-    os.getenv(
-        "MAX_SPREAD_CENTS",
-        "8",
-    )
-)
-
-MAX_ALERTS_PER_SCAN = int(
-    os.getenv(
-        "MAX_ALERTS_PER_SCAN",
-        "5",
-    )
-)
-
-ALERT_COOLDOWN_SECONDS = int(
-    os.getenv(
-        "ALERT_COOLDOWN_SECONDS",
-        "3600",
-    )
-)
-
-STATE_FILE = Path(
-    os.getenv(
-        "STATE_FILE",
-        "sports_bot_state.json",
-    )
-)
+logger = logging.getLogger("sports-radar")
 
 RUNNING = True
 
 
-SPORT_WORDS = [
-    "nfl",
-    "nba",
-    "mlb",
-    "nhl",
-    "wnba",
-    "ncaaf",
-    "ncaab",
-    "football",
-    "basketball",
-    "baseball",
-    "hockey",
-    "soccer",
-    "tennis",
-    "golf",
-    "ufc",
-    "mma",
-    "boxing",
-    "sports",
-]
+# ============================================================
+# STATE
+# ============================================================
+
+def default_state():
+    return {
+        "status": "starting",
+        "last_alert_by_ticker": {},
+        "last_scan_at": None,
+        "live_tracked_markets": {},
+    }
 
 
-logging.basicConfig(
-    level=logging.INFO,
-    format=(
-        "%(asctime)s UTC | "
-        "%(levelname)s | "
-        "%(message)s"
-    ),
-)
+def load_state():
+    if not STATE_FILE.exists():
+        return default_state()
 
-logger = logging.getLogger(
-    "sports-radar"
-)
+    try:
+        with STATE_FILE.open("r", encoding="utf-8") as file:
+            saved = json.load(file)
+
+        state = default_state()
+        state.update(saved)
+        return state
+    except Exception:
+        logger.exception("Could not read saved state.")
+        return default_state()
 
 
-@app.route("/")
-def home():
+def save_state(state):
+    try:
+        with STATE_FILE.open("w", encoding="utf-8") as file:
+            json.dump(state, file, indent=2)
+    except Exception:
+        logger.exception("Could not save state.")
 
-    return jsonify(
-        {
-            "status": "running",
-            "service": "Sports Favorite Radar",
-            "mode": "alert-only",
-            "minimum_implied_probability": (
-                MIN_WIN_PROBABILITY
+
+# ============================================================
+# BASIC HELPERS
+# ============================================================
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def first_value(data, keys, default=None):
+    for key in keys:
+        value = data.get(key)
+        if value is not None:
+            return value
+    return default
+
+
+def dollars_to_cents(value, default=None):
+    if value is None:
+        return default
+
+    try:
+        return int(
+            (Decimal(str(value)) * Decimal("100")).quantize(
+                Decimal("1")
+            )
+        )
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+def cents_to_text(value):
+    if value is None:
+        return "N/A"
+
+    return f"{int(value)}¢"
+
+
+def get_market_ticker(market):
+    return str(market.get("ticker", "unknown-ticker"))
+
+
+def get_series_ticker(market):
+    return str(market.get("series_ticker", "")).strip()
+
+
+def get_kalshi_market_url(market):
+    series_ticker = get_series_ticker(market)
+
+    if not series_ticker:
+        return "https://kalshi.com/markets"
+
+    return f"https://kalshi.com/markets/{series_ticker.lower()}"
+
+
+def get_market_title(market):
+    return str(first_value(
+        market,
+        [
+            "title",
+            "subtitle",
+            "yes_sub_title",
+            "event_title",
+            "ticker",
+        ],
+        "Unknown Kalshi market",
+    ))
+
+
+def get_volume(market):
+    raw_volume = first_value(
+        market,
+        [
+            "volume",
+            "volume_fp",
+            "volume_24h",
+            "open_interest",
+        ],
+        0,
+    )
+
+    try:
+        return int(Decimal(str(raw_volume)))
+    except (InvalidOperation, ValueError, TypeError):
+        return 0
+
+
+def get_close_time(market):
+    return str(first_value(
+        market,
+        [
+            "close_time",
+            "expiration_time",
+            "expected_expiration_time",
+        ],
+        "N/A",
+    ))
+
+
+# ============================================================
+# SPORT / PROP LABELS
+# ============================================================
+
+def get_sport_name(market):
+    text = " ".join([
+        str(market.get("ticker", "")),
+        str(market.get("title", "")),
+        str(market.get("event_title", "")),
+        str(market.get("category", "")),
+        str(market.get("series_ticker", "")),
+    ]).upper()
+
+    sport_map = [
+        ("MLB", "⚾ MLB"),
+        ("NFL", "🏈 NFL"),
+        ("NCAAF", "🏈 College Football"),
+        ("NBA", "🏀 NBA"),
+        ("NCAAB", "🏀 College Basketball"),
+        ("NHL", "🏒 NHL"),
+        ("MLS", "⚽ MLS"),
+        ("EPL", "⚽ Soccer"),
+        ("SOCCER", "⚽ Soccer"),
+        ("TENNIS", "🎾 Tennis"),
+        ("GOLF", "⛳ Golf"),
+        ("UFC", "🥊 MMA"),
+        ("MMA", "🥊 MMA"),
+        ("BOX", "🥊 Boxing"),
+    ]
+
+    for keyword, label in sport_map:
+        if keyword in text:
+            return label
+
+    return "🏟️ Sports"
+
+
+def looks_like_sports_market(market):
+    text = " ".join([
+        str(market.get("ticker", "")),
+        str(market.get("title", "")),
+        str(market.get("event_title", "")),
+        str(market.get("category", "")),
+        str(market.get("series_ticker", "")),
+    ]).upper()
+
+    sports_words = [
+        "MLB",
+        "NFL",
+        "NBA",
+        "NHL",
+        "NCAAB",
+        "NCAAF",
+        "SOCCER",
+        "MLS",
+        "EPL",
+        "TENNIS",
+        "GOLF",
+        "UFC",
+        "MMA",
+        "BOXING",
+        "BASEBALL",
+        "BASKETBALL",
+        "FOOTBALL",
+        "HOCKEY",
+    ]
+
+    return any(word in text for word in sports_words)
+
+
+def is_player_prop(market):
+    text = " ".join([
+        str(market.get("ticker", "")),
+        str(market.get("title", "")),
+        str(market.get("event_title", "")),
+        str(market.get("subtitle", "")),
+        str(market.get("yes_sub_title", "")),
+    ]).lower()
+
+    prop_words = [
+        "player",
+        "points",
+        "rebounds",
+        "assists",
+        "3-pointer",
+        "three pointer",
+        "passing yards",
+        "rushing yards",
+        "receiving yards",
+        "receptions",
+        "touchdown",
+        "strikeouts",
+        "hits",
+        "home run",
+        "runs",
+        "rbi",
+        "goals",
+        "shots",
+        "blocks",
+        "steals",
+    ]
+
+    return any(word in text for word in prop_words)
+
+
+def get_bet_type(market):
+    if is_player_prop(market):
+        return "👤 PLAYER PROP"
+
+    return "🏆 GAME / TEAM PICK"
+
+
+# ============================================================
+# LIVE KALSHI DATA
+# ============================================================
+
+def fetch_open_markets():
+    response = requests.get(
+        f"{KALSHI_BASE_URL}/markets",
+        params={
+            "status": "open",
+            "limit": 1000,
+        },
+        timeout=20,
+    )
+    response.raise_for_status()
+
+    payload = response.json()
+    return payload.get("markets", [])
+
+
+def get_live_market(ticker):
+    response = requests.get(
+        f"{KALSHI_BASE_URL}/markets/{ticker}",
+        timeout=15,
+    )
+    response.raise_for_status()
+
+    payload = response.json()
+    return payload.get("market", payload)
+
+
+def fetch_orderbook(ticker):
+    response = requests.get(
+        f"{KALSHI_BASE_URL}/markets/{ticker}/orderbook",
+        timeout=15,
+    )
+    response.raise_for_status()
+
+    payload = response.json()
+
+    return payload.get(
+        "orderbook_fp",
+        payload.get("orderbook", payload),
+    )
+
+
+def get_best_bid_cents(levels):
+    if not levels:
+        return None
+
+    # Kalshi order-book levels are ascending;
+    # the final element is the highest/best bid.
+    last_level = levels[-1]
+
+    if isinstance(last_level, list) and len(last_level) >= 1:
+        return dollars_to_cents(last_level[0])
+
+    if isinstance(last_level, dict):
+        raw_price = first_value(
+            last_level,
+            [
+                "price_dollars",
+                "price",
+                "price_cents",
+            ],
+            None,
+        )
+
+        if raw_price is None:
+            return None
+
+        if "cents" in str(last_level):
+            return safe_int(raw_price, None)
+
+        return dollars_to_cents(raw_price)
+
+    return None
+
+
+def get_market_quote_cents(market, keys):
+    value = first_value(market, keys, None)
+
+    if value is None:
+        return None
+
+    key_text = " ".join(keys).lower()
+
+    if "dollars" in key_text:
+        return dollars_to_cents(value)
+
+    return safe_int(value, None)
+
+
+def get_prices(market):
+    ticker = get_market_ticker(market)
+
+    yes_bid = get_market_quote_cents(
+        market,
+        ["yes_bid", "yes_bid_dollars", "yes_price"],
+    )
+    no_bid = get_market_quote_cents(
+        market,
+        ["no_bid", "no_bid_dollars", "no_price"],
+    )
+
+    try:
+        orderbook = fetch_orderbook(ticker)
+
+        yes_levels = first_value(
+            orderbook,
+            ["yes_dollars", "yes", "yes_bids", "yes_orders"],
+            [],
+        )
+        no_levels = first_value(
+            orderbook,
+            ["no_dollars", "no", "no_bids", "no_orders"],
+            [],
+        )
+
+        live_yes_bid = get_best_bid_cents(yes_levels)
+        live_no_bid = get_best_bid_cents(no_levels)
+
+        if live_yes_bid is not None:
+            yes_bid = live_yes_bid
+
+        if live_no_bid is not None:
+            no_bid = live_no_bid
+
+    except Exception:
+        logger.warning(
+            "Orderbook unavailable for %s; using market quote.",
+            ticker,
+        )
+
+    yes_ask = 100 - no_bid if no_bid is not None else None
+    no_ask = 100 - yes_bid if yes_bid is not None else None
+
+    yes_mid = None
+    no_mid = None
+
+    if yes_bid is not None and yes_ask is not None:
+        yes_mid = round((yes_bid + yes_ask) / 2)
+
+    if no_bid is not None and no_ask is not None:
+        no_mid = round((no_bid + no_ask) / 2)
+
+    yes_spread = (
+        yes_ask - yes_bid
+        if yes_bid is not None and yes_ask is not None
+        else 999
+    )
+
+    no_spread = (
+        no_ask - no_bid
+        if no_bid is not None and no_ask is not None
+        else 999
+    )
+
+    return {
+        "yes_bid": yes_bid,
+        "yes_ask": yes_ask,
+        "yes_mid": yes_mid,
+        "yes_spread": yes_spread,
+        "no_bid": no_bid,
+        "no_ask": no_ask,
+        "no_mid": no_mid,
+        "no_spread": no_spread,
+    }
+
+
+# ============================================================
+# PICK FILTER
+# ============================================================
+
+def choose_pick(market):
+    prices = get_prices(market)
+    volume = get_volume(market)
+
+    yes_probability = prices["yes_mid"]
+    no_probability = prices["no_mid"]
+
+    if yes_probability is None or no_probability is None:
+        return None
+
+    if yes_probability >= no_probability:
+        side = "BET YES"
+        favorite_probability = yes_probability
+        entry_price = prices["yes_ask"]
+        spread = prices["yes_spread"]
+    else:
+        side = "BET NO"
+        favorite_probability = no_probability
+        entry_price = prices["no_ask"]
+        spread = prices["no_spread"]
+
+    if favorite_probability < MIN_FAVORITE_PROBABILITY:
+        return None
+
+    if volume < MIN_VOLUME:
+        return None
+
+    if spread > MAX_SPREAD_CENTS:
+        return None
+
+    # This is a market-quality filter, not a guaranteed prediction model.
+    # PLAYABLE means a stronger favorite with a tighter quote.
+    if favorite_probability >= 80 and spread <= 4:
+        tier = "PLAYABLE"
+        color = 0x22C55E
+    else:
+        tier = "WATCH"
+        color = 0xF59E0B
+
+    return {
+        "side": side,
+        "tier": tier,
+        "color": color,
+        "market_probability": favorite_probability,
+        "entry_price": entry_price,
+        "spread": spread,
+        "volume": volume,
+        "prices": prices,
+    }
+
+
+def get_live_favorite(market):
+    prices = get_prices(market)
+
+    yes_probability = prices["yes_mid"]
+    no_probability = prices["no_mid"]
+
+    if yes_probability is None or no_probability is None:
+        return None
+
+    if yes_probability >= no_probability:
+        return {
+            "side": "BUY YES",
+            "probability": yes_probability,
+            "entry_price": prices["yes_ask"],
+            "spread": prices["yes_spread"],
+            "prices": prices,
+        }
+
+    return {
+        "side": "BUY NO",
+        "probability": no_probability,
+        "entry_price": prices["no_ask"],
+        "spread": prices["no_spread"],
+        "prices": prices,
+    }
+
+
+# ============================================================
+# DISCORD
+# ============================================================
+
+def post_discord(payload):
+    if not DISCORD_WEBHOOK_URL:
+        logger.warning("DISCORD_WEBHOOK_URL is missing.")
+        return False
+
+    response = requests.post(
+        DISCORD_WEBHOOK_URL,
+        json=payload,
+        timeout=20,
+    )
+    response.raise_for_status()
+
+    return True
+
+
+def build_embed(market, pick):
+    prices = pick["prices"]
+    ticker = get_market_ticker(market)
+    sport = get_sport_name(market)
+    market_title = get_market_title(market)
+    close_time = get_close_time(market)
+    bet_type = get_bet_type(market)
+    kalshi_url = get_kalshi_market_url(market)
+
+    side_text = (
+        "BUY YES"
+        if pick["side"] == "BET YES"
+        else "BUY NO"
+    )
+
+    tier_text = (
+        "✅ PLAYABLE"
+        if pick["tier"] == "PLAYABLE"
+        else "👀 WATCH"
+    )
+
+    safety_text = (
+        "No break-even exit is guaranteed. If this contract moves "
+        "against you, do not chase. Only reduce or exit if an "
+        "opposite-side bid is available and it fits your own "
+        "pre-set loss limit."
+    )
+
+    return {
+        "username": "Sports Radar",
+        "embeds": [{
+            "title": f"{sport} | {tier_text}",
+            "url": kalshi_url,
+            "description": (
+                f"**{bet_type}**\n\n"
+                f"🎯 **EXACT KALSHI CONTRACT**\n"
+                f"**{market_title}**\n\n"
+                f"✅ **WHAT TO BUY ON KALSHI**\n"
+                f"**{side_text}**"
             ),
-            "minimum_volume": MIN_VOLUME,
-        }
+            "color": pick["color"],
+            "fields": [
+                {
+                    "name": "📌 KALSHI TICKER",
+                    "value": f"`{ticker}`",
+                    "inline": False,
+                },
+                {
+                    "name": "🎯 MARKET-IMPLIED CHANCE",
+                    "value": f"**{pick['market_probability']}%**",
+                    "inline": True,
+                },
+                {
+                    "name": "💵 LIVE ENTRY PRICE",
+                    "value": f"**{cents_to_text(pick['entry_price'])}**",
+                    "inline": True,
+                },
+                {
+                    "name": "💧 LIVE MARKET QUALITY",
+                    "value": (
+                        f"Volume: **{pick['volume']:,}**\n"
+                        f"Spread: **{pick['spread']}¢**\n"
+                        f"Status: **PASSED**"
+                    ),
+                    "inline": True,
+                },
+                {
+                    "name": "💵 LIVE KALSHI PRICES",
+                    "value": (
+                        f"YES: {cents_to_text(prices['yes_bid'])} bid / "
+                        f"{cents_to_text(prices['yes_ask'])} ask\n"
+                        f"NO: {cents_to_text(prices['no_bid'])} bid / "
+                        f"{cents_to_text(prices['no_ask'])} ask"
+                    ),
+                    "inline": False,
+                },
+                {
+                    "name": "⏰ MARKET CLOSE",
+                    "value": close_time,
+                    "inline": True,
+                },
+                {
+                    "name": "🔗 OPEN ON KALSHI",
+                    "value": f"[Tap to open the matching market]({kalshi_url})",
+                    "inline": False,
+                },
+                {
+                    "name": "⚠️ SAFETY / EXIT PLAN",
+                    "value": safety_text,
+                    "inline": False,
+                },
+            ],
+            "footer": {
+                "text": (
+                    "Alert-only • Confirm contract wording, lineup, "
+                    "injuries, and market rules before buying."
+                ),
+            },
+            "timestamp": now_iso(),
+        }],
+    }
+
+
+def build_live_update_embed(market, tracked, live):
+    ticker = get_market_ticker(market)
+    sport = get_sport_name(market)
+    market_title = get_market_title(market)
+    kalshi_url = get_kalshi_market_url(market)
+
+    old_probability = safe_int(
+        tracked.get("last_probability"),
+        live["probability"],
+    )
+    new_probability = live["probability"]
+    move = new_probability - old_probability
+
+    if move > 0:
+        movement_text = f"📈 +{move}¢ stronger"
+        color = 0x22C55E
+    elif move < 0:
+        movement_text = f"📉 {move}¢ weaker"
+        color = 0xEF4444
+    else:
+        movement_text = "➖ No material change"
+        color = 0xF59E0B
+
+    safety_text = (
+        "Live market update only. A cash-out or break-even result "
+        "cannot be guaranteed because the opposite-side bid and "
+        "available liquidity can change at any time."
+    )
+
+    prices = live["prices"]
+
+    return {
+        "username": "Sports Radar",
+        "embeds": [{
+            "title": f"{sport} | 🔴 LIVE KALSHI UPDATE",
+            "url": kalshi_url,
+            "description": (
+                f"**{market_title}**\n\n"
+                f"🎯 **CURRENT KALSHI ACTION:** {live['side']}\n"
+                f"📊 **MARKET MOVE:** {movement_text}"
+            ),
+            "color": color,
+            "fields": [
+                {
+                    "name": "📌 KALSHI TICKER",
+                    "value": f"`{ticker}`",
+                    "inline": False,
+                },
+                {
+                    "name": "📈 ORIGINAL CHANCE",
+                    "value": f"**{old_probability}%**",
+                    "inline": True,
+                },
+                {
+                    "name": "🔴 LIVE CHANCE",
+                    "value": f"**{new_probability}%**",
+                    "inline": True,
+                },
+                {
+                    "name": "💵 LIVE ENTRY PRICE",
+                    "value": f"**{cents_to_text(live['entry_price'])}**",
+                    "inline": True,
+                },
+                {
+                    "name": "💧 LIVE QUALITY",
+                    "value": (
+                        f"Volume: **{get_volume(market):,}**\n"
+                        f"Spread: **{live['spread']}¢**"
+                    ),
+                    "inline": True,
+                },
+                {
+                    "name": "💵 LIVE KALSHI PRICES",
+                    "value": (
+                        f"YES: {cents_to_text(prices['yes_bid'])} bid / "
+                        f"{cents_to_text(prices['yes_ask'])} ask\n"
+                        f"NO: {cents_to_text(prices['no_bid'])} bid / "
+                        f"{cents_to_text(prices['no_ask'])} ask"
+                    ),
+                    "inline": False,
+                },
+                {
+                    "name": "⏰ MARKET CLOSE",
+                    "value": get_close_time(market),
+                    "inline": True,
+                },
+                {
+                    "name": "🔗 OPEN ON KALSHI",
+                    "value": f"[Tap to open the matching market]({kalshi_url})",
+                    "inline": False,
+                },
+                {
+                    "name": "⚠️ SAFETY",
+                    "value": safety_text,
+                    "inline": False,
+                },
+            ],
+            "footer": {
+                "text": "Live price update • Do not chase a moving market",
+            },
+            "timestamp": now_iso(),
+        }],
+    }
+
+
+def send_startup_test():
+    payload = {
+        "username": "Sports Radar",
+        "embeds": [{
+            "title": "✅ SPORTS RADAR ONLINE",
+            "description": (
+                "Live Kalshi sports scanning is active.\n"
+                "Mode: Alert-only; no orders are placed."
+            ),
+            "color": 0x5865F2,
+            "timestamp": now_iso(),
+        }],
+    }
+
+    try:
+        post_discord(payload)
+        logger.info("Discord startup test sent.")
+    except Exception:
+        logger.exception("Discord startup test failed.")
+
+
+# ============================================================
+# PICK LOG
+# ============================================================
+
+def log_pick(market, pick):
+    file_exists = PICK_LOG_FILE.exists()
+
+    row = {
+        "alerted_at_utc": now_iso(),
+        "ticker": get_market_ticker(market),
+        "series_ticker": get_series_ticker(market),
+        "sport": get_sport_name(market),
+        "bet_type": get_bet_type(market),
+        "market_title": get_market_title(market),
+        "side": pick["side"],
+        "tier": pick["tier"],
+        "market_probability": pick["market_probability"],
+        "entry_price_cents": pick["entry_price"],
+        "spread_cents": pick["spread"],
+        "volume": pick["volume"],
+        "close_time": get_close_time(market),
+    }
+
+    with PICK_LOG_FILE.open(
+        "a",
+        newline="",
+        encoding="utf-8",
+    ) as file:
+        writer = csv.DictWriter(
+            file,
+            fieldnames=row.keys(),
+        )
+
+        if not file_exists:
+            writer.writeheader()
+
+        writer.writerow(row)
+
+
+# ============================================================
+# LIVE MARKET MONITOR
+# ============================================================
+
+def monitor_live_markets(state):
+    tracked_markets = state.get(
+        "live_tracked_markets",
+        {},
+    )
+    now = time.time()
+
+    for ticker, tracked in list(tracked_markets.items()):
+        started_at = safe_int(
+            tracked.get("tracking_started"),
+            0,
+        )
+
+        if now - started_at > LIVE_TRACK_HOURS * 3600:
+            tracked_markets.pop(ticker, None)
+            logger.info("Stopped tracking expired market %s.", ticker)
+            continue
+
+        last_checked = safe_int(
+            tracked.get("last_checked"),
+            0,
+        )
+
+        if now - last_checked < LIVE_GAME_CHECK_SECONDS:
+            continue
+
+        try:
+            market = get_live_market(ticker)
+            status = str(market.get("status", "")).lower()
+
+            if status != "open":
+                tracked_markets.pop(ticker, None)
+                logger.info("Stopped tracking closed market %s.", ticker)
+                continue
+
+            live = get_live_favorite(market)
+
+            if not live:
+                continue
+
+            old_probability = safe_int(
+                tracked.get("last_probability"),
+                live["probability"],
+            )
+
+            price_change = abs(
+                live["probability"] - old_probability
+            )
+
+            side_changed = (
+                tracked.get("last_side") is not None
+                and tracked.get("last_side") != live["side"]
+            )
+
+            tracked["last_checked"] = int(now)
+
+            if (
+                price_change >= LIVE_PRICE_MOVE_CENTS
+                or side_changed
+            ):
+                post_discord(
+                    build_live_update_embed(
+                        market,
+                        tracked,
+                        live,
+                    )
+                )
+
+                tracked["last_probability"] = live["probability"]
+                tracked["last_side"] = live["side"]
+                tracked["last_live_update"] = now_iso()
+
+                logger.info(
+                    "Live update: %s moved %s¢.",
+                    ticker,
+                    price_change,
+                )
+
+        except Exception:
+            logger.exception(
+                "Live tracking failed for %s.",
+                ticker,
+            )
+
+    state["live_tracked_markets"] = tracked_markets
+    save_state(state)
+
+
+# ============================================================
+# MARKET SCAN
+# ============================================================
+
+def should_alert(state, ticker):
+    last_alert = safe_int(
+        state["last_alert_by_ticker"].get(ticker),
+        0,
+    )
+
+    return (
+        time.time() - last_alert
+        >= ALERT_COOLDOWN_SECONDS
     )
 
 
-@app.route("/health")
+def scan_markets(state):
+    markets = fetch_open_markets()
+    candidates = []
+
+    for market in markets:
+        if not looks_like_sports_market(market):
+            continue
+
+        try:
+            pick = choose_pick(market)
+        except Exception:
+            logger.exception(
+                "Could not evaluate %s.",
+                get_market_ticker(market),
+            )
+            continue
+
+        if pick:
+            candidates.append((market, pick))
+
+    candidates.sort(
+        key=lambda item: (
+            item[1]["tier"] == "PLAYABLE",
+            item[1]["market_probability"],
+            item[1]["volume"],
+        ),
+        reverse=True,
+    )
+
+    alerts_sent = 0
+
+    for market, pick in candidates:
+        if alerts_sent >= MAX_ALERTS_PER_SCAN:
+            break
+
+        ticker = get_market_ticker(market)
+
+        if not should_alert(state, ticker):
+            continue
+
+        try:
+            post_discord(build_embed(market, pick))
+            log_pick(market, pick)
+
+            state["last_alert_by_ticker"][ticker] = int(time.time())
+
+            state["live_tracked_markets"][ticker] = {
+                "tracking_started": int(time.time()),
+                "last_checked": 0,
+                "last_probability": pick["market_probability"],
+                "last_side": (
+                    "BUY YES"
+                    if pick["side"] == "BET YES"
+                    else "BUY NO"
+                ),
+                "market_title": get_market_title(market),
+            }
+
+            save_state(state)
+
+            alerts_sent += 1
+
+            logger.info(
+                "Alert sent: %s | %s | %s",
+                ticker,
+                pick["side"],
+                pick["tier"],
+            )
+
+        except Exception:
+            logger.exception(
+                "Could not send alert for %s.",
+                ticker,
+            )
+
+    state["last_scan_at"] = now_iso()
+    state["status"] = "running"
+    save_state(state)
+
+    logger.info(
+        "Scan complete: %s candidate(s), %s alert(s).",
+        len(candidates),
+        alerts_sent,
+    )
+
+
+# ============================================================
+# RENDER HEALTH SERVER
+# ============================================================
+
+@app.get("/")
+def home():
+    return jsonify({
+        "service": "Sports Radar",
+        "mode": "alert-only",
+        "status": "running",
+    })
+
+
+@app.get("/health")
 def health():
-
-    return jsonify(
-        {
-            "status": "healthy",
-            "service": "Sports Favorite Radar",
-        }
-    )
+    return jsonify({
+        "ok": True,
+        "time": now_iso(),
+    })
 
 
 def run_web_server():
-
-    port = int(
-        os.getenv(
-            "PORT",
-            "10000",
-        )
-    )
-
-    logger.info(
-        "Health server listening on port %s.",
-        port,
-    )
+    port = int(os.getenv("PORT", "10000"))
 
     app.run(
         host="0.0.0.0",
@@ -164,909 +1066,57 @@ def run_web_server():
     )
 
 
-def build_session():
-
-    retry = Retry(
-        total=4,
-        connect=4,
-        read=4,
-        status=4,
-        backoff_factor=1,
-        status_forcelist=(
-            408,
-            429,
-            500,
-            502,
-            503,
-            504,
-        ),
-        allowed_methods=frozenset(
-            [
-                "GET",
-                "POST",
-            ]
-        ),
-        raise_on_status=False,
-    )
-
-    session = requests.Session()
-
-    session.mount(
-        "https://",
-        HTTPAdapter(
-            max_retries=retry
-        ),
-    )
-
-    session.headers.update(
-        {
-            "Accept": "application/json",
-            "User-Agent": (
-                "Sports-Favorite-Radar/1.3"
-            ),
-        }
-    )
-
-    return session
-
-
-SESSION = build_session()
-
-
-def utc_now():
-
-    return datetime.now(
-        timezone.utc
-    )
-
-
-def default_state():
-
-    return {
-        "status": "running",
-        "last_scan_at": None,
-        "last_error": None,
-        "test_message_sent": False,
-        "sent_alerts": {},
-    }
-
-
-def load_state():
-
-    if not STATE_FILE.exists():
-        return default_state()
-
-    try:
-
-        saved = json.loads(
-            STATE_FILE.read_text(
-                encoding="utf-8"
-            )
-        )
-
-        state = default_state()
-        state.update(saved)
-
-        return state
-
-    except Exception as error:
-
-        logger.warning(
-            "State file could not be loaded: %s",
-            error,
-        )
-
-        return default_state()
-
-
-def save_state(state):
-
-    try:
-
-        STATE_FILE.write_text(
-            json.dumps(
-                state,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-    except OSError as error:
-
-        logger.error(
-            "State save failed: %s",
-            error,
-        )
-
-
-def cents(value):
-
-    if value is None:
-        return None
-
-    try:
-
-        number = float(value)
-
-    except (
-        TypeError,
-        ValueError,
-    ):
-
-        return None
-
-    if 0 <= number <= 1:
-        number *= 100
-
-    return number
-
-
-def cents_text(value):
-
-    if value is None:
-        return "N/A"
-
-    return f"{value:.0f}c"
-
-
-def number_value(value, default=0.0):
-
-    try:
-
-        return float(value)
-
-    except (
-        TypeError,
-        ValueError,
-    ):
-
-        return default
-
-
-def is_sports_market(market):
-
-    searchable_text = " ".join(
-        str(
-            market.get(key, "")
-        )
-        for key in (
-            "ticker",
-            "title",
-            "subtitle",
-            "event_ticker",
-        )
-    ).lower()
-
-    return any(
-        word in searchable_text
-        for word in SPORT_WORDS
-    )
-
-
-def get_sport_name(market):
-
-    searchable_text = " ".join(
-        str(
-            market.get(key, "")
-        )
-        for key in (
-            "ticker",
-            "title",
-            "subtitle",
-            "event_ticker",
-        )
-    ).lower()
-
-    if "ncaaf" in searchable_text:
-        return "College Football"
-
-    if "ncaab" in searchable_text:
-        return "College Basketball"
-
-    if "wnba" in searchable_text:
-        return "WNBA"
-
-    if "nfl" in searchable_text:
-        return "NFL"
-
-    if "nba" in searchable_text:
-        return "NBA"
-
-    if "mlb" in searchable_text:
-        return "MLB"
-
-    if "nhl" in searchable_text:
-        return "NHL"
-
-    if "soccer" in searchable_text:
-        return "Soccer"
-
-    if "tennis" in searchable_text:
-        return "Tennis"
-
-    if "golf" in searchable_text:
-        return "Golf"
-
-    if "ufc" in searchable_text:
-        return "UFC"
-
-    if "mma" in searchable_text:
-        return "MMA"
-
-    if "boxing" in searchable_text:
-        return "Boxing"
-
-    if "football" in searchable_text:
-        return "Football"
-
-    if "basketball" in searchable_text:
-        return "Basketball"
-
-    if "baseball" in searchable_text:
-        return "Baseball"
-
-    if "hockey" in searchable_text:
-        return "Hockey"
-
-    return "Sports"
-
-
-def get_sport_emoji(sport):
-
-    sport_emojis = {
-        "NFL": "🏈",
-        "College Football": "🏈",
-        "NBA": "🏀",
-        "WNBA": "🏀",
-        "College Basketball": "🏀",
-        "MLB": "⚾",
-        "NHL": "🏒",
-        "Soccer": "⚽",
-        "Tennis": "🎾",
-        "Golf": "⛳",
-        "UFC": "🥊",
-        "MMA": "🥊",
-        "Boxing": "🥊",
-        "Football": "🏈",
-        "Basketball": "🏀",
-        "Baseball": "⚾",
-        "Hockey": "🏒",
-    }
-
-    return sport_emojis.get(
-        sport,
-        "🏆",
-    )
-
-
-def market_prices(market):
-
-    yes_bid = cents(
-        market.get(
-            "yes_bid_dollars",
-            market.get("yes_bid"),
-        )
-    )
-
-    no_bid = cents(
-        market.get(
-            "no_bid_dollars",
-            market.get("no_bid"),
-        )
-    )
-
-    yes_ask = cents(
-        market.get(
-            "yes_ask_dollars",
-            None,
-        )
-    )
-
-    no_ask = cents(
-        market.get(
-            "no_ask_dollars",
-            None,
-        )
-    )
-
-    if yes_ask is None and no_bid is not None:
-        yes_ask = 100 - no_bid
-
-    if no_ask is None and yes_bid is not None:
-        no_ask = 100 - yes_bid
-
-    return {
-        "yes_bid": yes_bid,
-        "yes_ask": yes_ask,
-        "no_bid": no_bid,
-        "no_ask": no_ask,
-    }
-
-
-def get_favorite_pick(market):
-
-    prices = market_prices(market)
-
-    yes_bid = prices["yes_bid"]
-    yes_ask = prices["yes_ask"]
-    no_bid = prices["no_bid"]
-    no_ask = prices["no_ask"]
-
-    volume = number_value(
-        market.get(
-            "volume",
-            market.get(
-                "volume_24h",
-                0,
-            ),
-        )
-    )
-
-    if (
-        yes_bid is None
-        or yes_ask is None
-        or no_bid is None
-        or no_ask is None
-    ):
-
-        return None
-
-    yes_probability = (
-        yes_bid + yes_ask
-    ) / 2
-
-    no_probability = (
-        no_bid + no_ask
-    ) / 2
-
-    yes_spread = yes_ask - yes_bid
-    no_spread = no_ask - no_bid
-
-    if volume < MIN_VOLUME:
-        return None
-
-    if (
-        yes_probability >= MIN_WIN_PROBABILITY
-        and yes_spread <= MAX_SPREAD_CENTS
-    ):
-
-        return {
-            "signal": "BET YES",
-            "side": "YES",
-            "probability": yes_probability,
-            "spread": yes_spread,
-            "volume": volume,
-            "prices": prices,
-            "reason": (
-                "YES is the market favorite "
-                "and passed the volume and "
-                "spread checks."
-            ),
-        }
-
-    if (
-        no_probability >= MIN_WIN_PROBABILITY
-        and no_spread <= MAX_SPREAD_CENTS
-    ):
-
-        return {
-            "signal": "BET NO",
-            "side": "NO",
-            "probability": no_probability,
-            "spread": no_spread,
-            "volume": volume,
-            "prices": prices,
-            "reason": (
-                "NO is the market favorite "
-                "and passed the volume and "
-                "spread checks."
-            ),
-        }
-
-    return None
-
-
-def get_open_markets():
-
-    response = SESSION.get(
-        f"{KALSHI_API_BASE_URL}/markets",
-        params={
-            "status": "open",
-            "limit": 1000,
-        },
-        timeout=(5, 30),
-    )
-
-    response.raise_for_status()
-
-    body = response.json()
-
-    markets = body.get(
-        "markets",
-        [],
-    )
-
-    if not isinstance(markets, list):
-        raise ValueError(
-            "Kalshi markets response was invalid."
-        )
-
-    return markets
-
-
-def alert_key(market, pick):
-
-    ticker = market.get(
-        "ticker",
-        "unknown-market",
-    )
-
-    probability = round(
-        pick["probability"]
-    )
-
-    return (
-        f"{ticker}:"
-        f"{pick['side']}:"
-        f"{probability}"
-    )
-
-
-def should_alert(state, key):
-
-    sent_alerts = state.get(
-        "sent_alerts",
-        {},
-    )
-
-    previous_timestamp = sent_alerts.get(key)
-
-    if previous_timestamp is None:
-        return True
-
-    return (
-        time.time()
-        - previous_timestamp
-    ) >= ALERT_COOLDOWN_SECONDS
-
-
-def clean_sent_alerts(state):
-
-    cutoff = (
-        time.time()
-        - (ALERT_COOLDOWN_SECONDS * 2)
-    )
-
-    sent_alerts = state.get(
-        "sent_alerts",
-        {},
-    )
-
-    state["sent_alerts"] = {
-        key: value
-        for key, value in sent_alerts.items()
-        if value >= cutoff
-    }
-
-
-def result_color(signal_name):
-
-    if signal_name == "BET YES":
-        return 0x2ECC71
-
-    if signal_name == "BET NO":
-        return 0xE74C3C
-
-    return 0xF1C40F
-
-
-def result_emoji(signal_name):
-
-    if signal_name == "BET YES":
-        return "🟢"
-
-    if signal_name == "BET NO":
-        return "🔴"
-
-    return "⚪"
-
-
-def market_title(market):
-
-    title = str(
-        market.get(
-            "title",
-            "",
-        )
-    ).strip()
-
-    subtitle = str(
-        market.get(
-            "subtitle",
-            "",
-        )
-    ).strip()
-
-    if title and subtitle:
-        return f"{title} — {subtitle}"
-
-    if title:
-        return title
-
-    return str(
-        market.get(
-            "ticker",
-            "Sports market",
-        )
-    )
-
-
-def bet_instruction(pick):
-
-    if pick["side"] == "YES":
-
-        return (
-            "BET **YES** on this market"
-        )
-
-    return (
-        "BET **NO** on this market"
-    )
-
-
-def build_test_embed():
-
-    return {
-        "title": "✅ SPORTS BOT TEST",
-        "description": (
-            "🏆 **Sports Favorite Radar**\n\n"
-            "Your Discord webhook connection "
-            "is working.\n\n"
-            "The bot is alert-only and does "
-            "not place orders."
-        ),
-        "color": 0x2ECC71,
-        "footer": {
-            "text": (
-                "Sports Favorite Radar | "
-                "Discord Test"
-            )
-        },
-        "timestamp": utc_now().isoformat(),
-    }
-
-
-def build_sports_embed(market, pick):
-
-    prices = pick["prices"]
-
-    close_time = market.get(
-        "close_time",
-        market.get(
-            "expiration_time",
-            "N/A",
-        ),
-    )
-
-    ticker = market.get(
-        "ticker",
-        "N/A",
-    )
-
-    sport = get_sport_name(market)
-    sport_emoji = get_sport_emoji(sport)
-    game = market_title(market)
-
-    probability = round(
-        pick["probability"]
-    )
-
-    spread = pick["spread"]
-    volume = pick["volume"]
-
-    description = (
-        f"{sport_emoji} **{sport} PICK RADAR**\n\n"
-        f"🏟️ **GAME**\n"
-        f"**{game}**\n\n"
-        f"🎯 **WHAT TO BET**\n"
-        f"{bet_instruction(pick)}\n\n"
-        f"📊 **MARKET-IMPLIED WIN CHANCE**\n"
-        f"**{probability}%**\n\n"
-        f"💵 **LIVE KALSHI PRICES**\n"
-        f"YES: **{cents_text(prices['yes_bid'])} bid / "
-        f"{cents_text(prices['yes_ask'])} ask**\n"
-        f"NO: **{cents_text(prices['no_bid'])} bid / "
-        f"{cents_text(prices['no_ask'])} ask**\n\n"
-        f"💧 **MARKET QUALITY**\n"
-        f"Volume: **{volume:,.0f}**\n"
-        f"Spread: **{spread:.1f}c**\n"
-        f"Status: **PASSED**\n\n"
-        f"🕒 **MARKET CLOSE**\n"
-        f"**{close_time}**\n\n"
-        f"🛡️ **SAFETY ALERT**\n"
-        f"If this game or market starts moving "
-        f"against your position, do not chase it. "
-        f"Use a pre-set exit or cash-out plan "
-        f"to limit loss or protect a near "
-        f"break-even result.\n\n"
-        f"🔍 **WHY IT ALERTED**\n"
-        f"{pick['reason']}\n\n"
-        f"🏷️ Market: `{ticker}`\n\n"
-        f"⚠️ Market-implied probability is "
-        f"not a guaranteed outcome."
-    )
-
-    return {
-        "title": (
-            f"{sport_emoji} "
-            f"{sport} — "
-            f"{pick['signal']}"
-        ),
-        "description": description,
-        "color": result_color(
-            pick["signal"]
-        ),
-        "footer": {
-            "text": (
-                "Sports Favorite Radar | "
-                "Alert Only"
-            )
-        },
-        "timestamp": utc_now().isoformat(),
-    }
-
-
-def send_discord(embed):
-
-    if not DISCORD_WEBHOOK_URL:
-
-        return (
-            False,
-            "DISCORD_WEBHOOK_URL is missing.",
-        )
-
-    payload = {
-        "username": "Sports Radar",
-        "embeds": [embed],
-    }
-
-    try:
-
-        response = SESSION.post(
-            DISCORD_WEBHOOK_URL,
-            json=payload,
-            timeout=(5, 30),
-        )
-
-        response.raise_for_status()
-
-        return True, None
-
-    except requests.RequestException as error:
-
-        return False, str(error)
-
-
-def send_startup_test(state):
-
-    if state.get("test_message_sent"):
-        return state
-
-    success, error = send_discord(
-        build_test_embed()
-    )
-
-    if success:
-
-        state["test_message_sent"] = True
-        state["last_error"] = None
-
-        logger.info(
-            "Discord startup test sent."
-        )
-
-    else:
-
-        state["last_error"] = (
-            f"Discord startup test failed: {error}"
-        )
-
-        logger.error(
-            "%s",
-            state["last_error"],
-        )
-
-    save_state(state)
-
-    return state
-
-
-def scan_once(state):
-
-    markets = get_open_markets()
-
-    sports_markets = [
-        market
-        for market in markets
-        if is_sports_market(market)
-    ]
-
-    picks = []
-
-    for market in sports_markets:
-
-        pick = get_favorite_pick(market)
-
-        if pick is None:
-            continue
-
-        picks.append(
-            (
-                market,
-                pick,
-            )
-        )
-
-    picks.sort(
-        key=lambda item: (
-            item[1]["probability"],
-            item[1]["volume"],
-        ),
-        reverse=True,
-    )
-
-    clean_sent_alerts(state)
-
-    alerts_sent = []
-
-    for market, pick in picks:
-
-        if len(alerts_sent) >= MAX_ALERTS_PER_SCAN:
-            break
-
-        key = alert_key(market, pick)
-
-        if not should_alert(state, key):
-            continue
-
-        embed = build_sports_embed(
-            market,
-            pick,
-        )
-
-        success, error = send_discord(embed)
-
-        if success:
-
-            state["sent_alerts"][key] = time.time()
-
-            alerts_sent.append(
-                (
-                    market.get(
-                        "ticker",
-                        "unknown",
-                    ),
-                    pick["signal"],
-                    round(
-                        pick["probability"]
-                    ),
-                )
-            )
-
-        else:
-
-            logger.error(
-                "Discord send failed for %s: %s",
-                market.get(
-                    "ticker",
-                    "unknown",
-                ),
-                error,
-            )
-
-    state["last_scan_at"] = (
-        utc_now().isoformat()
-    )
-
-    state["last_error"] = None
-    state["status"] = "running"
-
-    save_state(state)
-
-    logger.info(
-        "Sports scanned=%s | "
-        "favorites=%s | sent=%s",
-        len(sports_markets),
-        len(picks),
-        len(alerts_sent),
-    )
-
-    return state
-
-
-def shutdown(signum, frame):
-
+def stop_handler(signum, frame):
     global RUNNING
-
     RUNNING = False
+    logger.info("Shutdown signal received.")
 
-    logger.info(
-        "Shutdown signal received."
-    )
 
+# ============================================================
+# MAIN
+# ============================================================
 
 def main():
+    global RUNNING
 
-    if not DISCORD_WEBHOOK_URL:
-
-        raise SystemExit(
-            "DISCORD_WEBHOOK_URL is missing."
-        )
-
-    signal.signal(
-        signal.SIGINT,
-        shutdown,
-    )
-
-    signal.signal(
-        signal.SIGTERM,
-        shutdown,
-    )
+    signal.signal(signal.SIGINT, stop_handler)
+    signal.signal(signal.SIGTERM, stop_handler)
 
     state = load_state()
-
-    logger.info(
-        "Sports Favorite Radar started."
-    )
-
-    logger.info(
-        "Rule: %s%%+ implied chance, "
-        "%s+ volume, %sc max spread.",
-        MIN_WIN_PROBABILITY,
-        MIN_VOLUME,
-        MAX_SPREAD_CENTS,
-    )
+    state["status"] = "starting"
+    save_state(state)
 
     Thread(
         target=run_web_server,
         daemon=True,
     ).start()
 
-    state = send_startup_test(state)
+    send_startup_test()
+
+    last_scan_time = 0
 
     while RUNNING:
+        now = time.time()
 
         try:
+            if now - last_scan_time >= CHECK_EVERY_SECONDS:
+                scan_markets(state)
+                last_scan_time = now
 
-            state = scan_once(state)
+            monitor_live_markets(state)
 
-        except Exception as error:
+        except Exception:
+            logger.exception("Sports Radar cycle failed.")
 
-            state["last_error"] = str(error)
-            state["status"] = "running"
-
-            save_state(state)
-
-            logger.exception(
-                "Sports scan failed."
-            )
-
-        for _ in range(
-            CHECK_EVERY_SECONDS
-        ):
-
+        for _ in range(LIVE_GAME_CHECK_SECONDS):
             if not RUNNING:
                 break
-
             time.sleep(1)
 
     state["status"] = "stopped"
-
     save_state(state)
 
-    logger.info(
-        "Sports Favorite Radar stopped."
-    )
+    logger.info("Sports Radar stopped.")
 
 
 if __name__ == "__main__":
